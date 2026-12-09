@@ -8,7 +8,7 @@ The code is fairly densely commented, and is therefore fairly understandable.
 
 ## Operating principle
 The interpreter operates by compiling valid Brainfuck files (passed in as a
-command line arg) into its x64 machine code equivalent, after some straight-forward
+command line arg) into its x64 machine code equivalent, after some straightforward
 optimizations have been carried out. The in-memory buffer the machine code was
 written to is then made executable, and called into.
 
