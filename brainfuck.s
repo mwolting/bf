@@ -164,11 +164,121 @@ bf_loop_begin:
 bf_zero_pattern:
         #If -] follows the [, that means the current cell must be zeroed
         cmpw $0x5d2d, 1(%r12, %r13, 1)
-        jne bf_zero_pattern_end
+        jne bf_mul_pattern
 bf_yes:
         movq $0x002c04c643, (%r14) #movq $0, (%r12, %r13, 1)
         addq $5, %r14
         addq $3, %r13
+        jmp bf_parse_loop
+bf_mul_pattern:
+        #A loop whose body only contains +-<>, returns to the same cell and
+        #decreases that cell by exactly one per iteration is a multiply loop:
+        #it adds (cell * n) to every cell it touches, then zeroes the cell.
+        #Scan ahead to check whether the loop matches that pattern.
+        leaq 1(%r13), %r8       #Scan index
+        movq $0, %r9            #Pointer offset from the loop cell
+        movb $0, %r10b          #Net change to the loop cell
+bf_mul_scan:
+        movb (%r12, %r8, 1), %al #Load the next source character
+        incq %r8
+        cmpb $93, %al           #End of the loop (])
+        je bf_mul_scan_end
+        cmpb $62, %al           #Increase address pointer (>)
+        jne bf_mul_scan_not_next
+        incq %r9
+        jmp bf_mul_scan
+bf_mul_scan_not_next:
+        cmpb $60, %al           #Decrease address pointer (<)
+        jne bf_mul_scan_not_prev
+        decq %r9
+        jmp bf_mul_scan
+bf_mul_scan_not_prev:
+        cmpb $43, %al           #Increase value at address (+)
+        jne bf_mul_scan_not_incr
+        cmpq $0, %r9
+        jne bf_mul_scan         #Only the loop cell's change matters here
+        incb %r10b
+        jmp bf_mul_scan
+bf_mul_scan_not_incr:
+        cmpb $45, %al           #Decrease value at address (-)
+        jne bf_mul_scan_not_decr
+        cmpq $0, %r9
+        jne bf_mul_scan
+        decb %r10b
+        jmp bf_mul_scan
+bf_mul_scan_not_decr:
+        cmpb $0, %al            #End of source: not a multiply loop
+        je bf_zero_pattern_end
+        cmpb $91, %al           #Nested loop: not a multiply loop
+        je bf_zero_pattern_end
+        cmpb $46, %al           #Output: not a multiply loop
+        je bf_zero_pattern_end
+        cmpb $44, %al           #Input: not a multiply loop
+        je bf_zero_pattern_end
+        jmp bf_mul_scan         #Any other character is a comment
+bf_mul_scan_end:
+        cmpq $0, %r9            #The loop must end on the loop cell
+        jne bf_zero_pattern_end
+        cmpb $-1, %r10b         #and decrease it by exactly one
+        jne bf_zero_pattern_end
+
+        #Emit the multiply loop as straight-line code
+        movq $0x04b60f43, (%r14) #movzbl (%r12, %r13, 1), %eax
+        movb $0x2c, 4(%r14)
+        addq $5, %r14
+        incq %r13               #Skip the [
+        movq $0, %r9            #Pointer offset from the loop cell
+bf_mul_emit:
+        movb (%r12, %r13), %dil #Load the next source character
+        incq %r13
+        cmpb $93, %dil          #End of the loop (])
+        je bf_mul_emit_end
+        cmpb $62, %dil          #Increase address pointer (>)
+        jne bf_mul_emit_not_next
+        incq %r9
+        jmp bf_mul_emit
+bf_mul_emit_not_next:
+        cmpb $60, %dil          #Decrease address pointer (<)
+        jne bf_mul_emit_not_prev
+        decq %r9
+        jmp bf_mul_emit
+bf_mul_emit_not_prev:
+        cmpb $43, %dil          #Start a run of +
+        jne bf_mul_emit_not_incr
+        movb $1, %r15b
+        jmp bf_mul_run
+bf_mul_emit_not_incr:
+        cmpb $45, %dil          #Start a run of -
+        jne bf_mul_emit         #Any other character is a comment
+        movb $-1, %r15b
+bf_mul_run:                     #Sum up the run of + and -
+        movb (%r12, %r13), %dil
+        cmpb $43, %dil
+        jne bf_mul_run_not_incr
+        incb %r15b
+        incq %r13
+        jmp bf_mul_run
+bf_mul_run_not_incr:
+        cmpb $45, %dil
+        jne bf_mul_run_end
+        decb %r15b
+        incq %r13
+        jmp bf_mul_run
+bf_mul_run_end:
+        cmpq $0, %r9            #The loop cell itself is zeroed at the end
+        je bf_mul_emit
+        cmpb $0, %r15b          #A run that adds up to 0 does nothing
+        je bf_mul_emit
+        movq $0xd06b, (%r14)    #imull ${%r15b}, %eax, %edx
+        movb %r15b, 2(%r14)
+        addq $3, %r14
+        movq $0x2c940043, (%r14) #addb %dl, {%r9d}(%r12, %r13, 1)
+        movl %r9d, 4(%r14)
+        addq $8, %r14
+        jmp bf_mul_emit
+bf_mul_emit_end:
+        movq $0x002c04c643, (%r14) #movq $0, (%r12, %r13, 1)
+        addq $5, %r14
         jmp bf_parse_loop
 bf_zero_pattern_end:
         pushq %r14
@@ -288,8 +398,8 @@ read_file:
         syscall
 
         pushq %rax              #Store file descriptor for later use
-        movq $64, %rdi
-        call malloc             #Allocate a 64 byte buffer for file stats
+        movq $144, %rdi
+        call malloc             #Allocate a buffer for file stats (sizeof(struct stat))
         popq %rdi               #Load the file descriptor into rdi
         pushq %rdi              #Store it again for later use
         pushq %rax              #Store the address of file stats for later use
