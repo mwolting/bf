@@ -42,10 +42,24 @@ wrong_args:
         mov $0, %rax
         call exit
 
+## Emits code that applies the pending pointer offset (%rbx) to the heap
+## index, and resets the pending offset. Pointer moves are only applied
+## where the generated code needs the real index: at loop boundaries.
+.macro emit_commit_offset
+        testq %rbx, %rbx
+        je .Lcommit_skip\@
+        movl $0xc58149, (%r14)  #addq ${%rbx}, %r13
+        movl %ebx, 3(%r14)      #Actual immediate value
+        addq $7, %r14
+        xorl %ebx, %ebx
+.Lcommit_skip\@:
+.endm
+
 ## r12: Source address
 ## r13: Source index
 ## r14: Target address
 ## r15: Various temporary things
+## rbx: Pending pointer offset that has not been added to the heap index yet
 ##
 ## Returns pointer to function that takes one param:
 ##      rdi: base address of brainfuck heap
@@ -62,13 +76,16 @@ compile_brainfuck:
         pushq %r12
         pushq %r13
         pushq %r14
+        pushq %rbx
 
         movq %rdi, %r12         #Set up the source address
         movq $0, %r13           #Set up the source index
+        movq $0, %rbx           #No pending pointer offset yet
 
         ##Allocate a block of memory to emit code to
         movq $0, %rdi
-        shl $4, %rsi            #Allocate 8 bytes per character for instructions
+        shl $5, %rsi            #Allocate 32 bytes per character for instructions
+        addq $64, %rsi          #Plus room for the prelude and epilogue
         movq $3, %rdx         #PROT_READ | PROT_WRITE
         movq $0x22, %rcx
         movq $-1, %r8
@@ -112,8 +129,9 @@ bf_parse_loop_switch:
         jmp bf_parse_loop
 
 bf_put_char:
-        movq $0x2C3C8D43, (%r14) #leaq (%12, %13, 1), %rdi
-        addq $4, %r14
+        movl $0x2cbc8d4b, (%r14) #leaq {%rbx}(%r12, %r13, 1), %rdi
+        movl %ebx, 4(%r14)
+        addq $8, %r14
         movq $0xBA49, (%r14)    #movq $my_putchar, %r10
         addq $2, %r14
         movq $my_putchar, (%r14)
@@ -123,8 +141,9 @@ bf_put_char:
         incq %r13
         jmp bf_parse_loop
 bf_get_char:
-        movq $0x2C3C8D43, (%r14) #leaq (%12, %13, 1), %rdi
-        addq $4, %r14
+        movl $0x2cbc8d4b, (%r14) #leaq {%rbx}(%r12, %r13, 1), %rdi
+        movl %ebx, 4(%r14)
+        addq $8, %r14
         movq $0xBA49, (%r14)    #movq $my_getchar, %r10
         addq $2, %r14
         movq $my_getchar, (%r14)
@@ -154,23 +173,153 @@ bf_not_incr:
 bf_incrdecr_end:
         cmpb $0, %r15b
         je bf_parse_loop_switch #If it adds up to 0 do nothing
-        movq $0x2c048043, (%r14) #addb ${%r15b}, (%r12, %r13, 1)
-        addq $4, %r14
-        movb %r15b, (%r14)      #Actual immediate value for previous instruction
-        incq %r14
+        movl $0x2c848043, (%r14) #addb ${%r15b}, {%rbx}(%r12, %r13, 1)
+        movl %ebx, 4(%r14)
+        movb %r15b, 8(%r14)     #Actual immediate value for previous instruction
+        addq $9, %r14
         jmp bf_parse_loop_switch #Parse the next command
 
 bf_loop_begin:
 bf_zero_pattern:
         #If -] follows the [, that means the current cell must be zeroed
         cmpw $0x5d2d, 1(%r12, %r13, 1)
-        jne bf_zero_pattern_end
-bf_yes:
-        movq $0x002c04c643, (%r14) #movq $0, (%r12, %r13, 1)
-        addq $5, %r14
+        jne bf_mul_check
+        movl $0x2c84c643, (%r14) #movb $0, {%rbx}(%r12, %r13, 1)
+        movl %ebx, 4(%r14)
+        movb $0, 8(%r14)
+        addq $9, %r14
         addq $3, %r13
         jmp bf_parse_loop
-bf_zero_pattern_end:
+
+        #Check for a copy/multiply loop such as [->++>+<<]: only + - < >,
+        #ending where it started, and decreasing its own cell by exactly 1.
+        #Such a loop runs n times, where n is the starting value of its cell,
+        #so it can be replaced by adding multiples of n to the other cells.
+bf_mul_check:
+        leaq 1(%r13), %rsi      #Index into the loop body
+        xorq %rcx, %rcx         #Offset relative to the loop's cell
+        xorl %edx, %edx         #Net change to the loop's cell
+bf_mul_check_loop:
+        movb (%r12, %rsi, 1), %al
+        cmpb $93, %al           #] ends the loop body
+        je bf_mul_check_end
+        cmpb $62, %al           #>
+        je bf_mul_check_next_addr
+        cmpb $60, %al           #<
+        je bf_mul_check_prev_addr
+        cmpb $43, %al           #+
+        je bf_mul_check_incr
+        cmpb $45, %al           #-
+        je bf_mul_check_decr
+        cmpb $91, %al           #Nested loops, I/O and the end of the source
+        je bf_loop_generic      #can't be replaced
+        cmpb $46, %al
+        je bf_loop_generic
+        cmpb $44, %al
+        je bf_loop_generic
+        cmpb $0, %al
+        je bf_loop_generic
+        jmp bf_mul_check_next
+bf_mul_check_next_addr:
+        incq %rcx
+        jmp bf_mul_check_next
+bf_mul_check_prev_addr:
+        decq %rcx
+        jmp bf_mul_check_next
+bf_mul_check_incr:
+        testq %rcx, %rcx
+        jne bf_mul_check_next
+        incb %dl
+        jmp bf_mul_check_next
+bf_mul_check_decr:
+        testq %rcx, %rcx
+        jne bf_mul_check_next
+        decb %dl
+bf_mul_check_next:
+        incq %rsi
+        jmp bf_mul_check_loop
+bf_mul_check_end:
+        testq %rcx, %rcx        #The loop must end where it started
+        jne bf_loop_generic
+        cmpb $-1, %dl           #and decrease its cell by exactly 1
+        jne bf_loop_generic
+
+        movl $0x2c848a43, (%r14) #movb {%rbx}(%r12, %r13, 1), %al
+        movl %ebx, 4(%r14)
+        addq $8, %r14
+        leaq 1(%r13), %rsi      #Walk the loop body again to emit the additions
+        xorq %rcx, %rcx
+bf_mul_emit_loop:
+        movb (%r12, %rsi, 1), %al
+        cmpb $93, %al
+        je bf_mul_emit_end
+        cmpb $62, %al
+        je bf_mul_emit_next_addr
+        cmpb $60, %al
+        je bf_mul_emit_prev_addr
+        cmpb $43, %al
+        je bf_mul_emit_run
+        cmpb $45, %al
+        je bf_mul_emit_run
+        incq %rsi
+        jmp bf_mul_emit_loop
+bf_mul_emit_next_addr:
+        incq %rcx
+        incq %rsi
+        jmp bf_mul_emit_loop
+bf_mul_emit_prev_addr:
+        decq %rcx
+        incq %rsi
+        jmp bf_mul_emit_loop
+bf_mul_emit_run:                #Sum a run of + and - into the multiplier
+        xorl %r15d, %r15d
+bf_mul_emit_run_loop:
+        movb (%r12, %rsi, 1), %al
+        cmpb $43, %al
+        jne bf_mul_emit_run_not_incr
+        incb %r15b
+        incq %rsi
+        jmp bf_mul_emit_run_loop
+bf_mul_emit_run_not_incr:
+        cmpb $45, %al
+        jne bf_mul_emit_run_end
+        decb %r15b
+        incq %rsi
+        jmp bf_mul_emit_run_loop
+bf_mul_emit_run_end:
+        testq %rcx, %rcx        #The loop's own cell is zeroed at the end
+        je bf_mul_emit_loop
+        testb %r15b, %r15b
+        je bf_mul_emit_loop
+        leaq (%rbx, %rcx), %r9  #Offset of the target cell
+        cmpb $1, %r15b
+        jne bf_mul_emit_not_one
+        movl $0x2c840043, (%r14) #addb %al, {%r9}(%r12, %r13, 1)
+        jmp bf_mul_emit_disp
+bf_mul_emit_not_one:
+        cmpb $-1, %r15b
+        jne bf_mul_emit_imul
+        movl $0x2c842843, (%r14) #subb %al, {%r9}(%r12, %r13, 1)
+        jmp bf_mul_emit_disp
+bf_mul_emit_imul:
+        movw $0xc86b, (%r14)    #imul ${%r15b}, %eax, %ecx
+        movb %r15b, 2(%r14)
+        addq $3, %r14
+        movl $0x2c8c0043, (%r14) #addb %cl, {%r9}(%r12, %r13, 1)
+bf_mul_emit_disp:
+        movl %r9d, 4(%r14)
+        addq $8, %r14
+        jmp bf_mul_emit_loop
+bf_mul_emit_end:
+        movl $0x2c84c643, (%r14) #movb $0, {%rbx}(%r12, %r13, 1)
+        movl %ebx, 4(%r14)
+        movb $0, 8(%r14)
+        addq $9, %r14
+        leaq 1(%rsi), %r13      #Continue after the ]
+        jmp bf_parse_loop
+
+bf_loop_generic:
+        emit_commit_offset
         pushq %r14
         movq $0x2C3C8043, (%r14) #cmpb $0, (%r12, %r13, 1)
         addq $5, %r14
@@ -180,6 +329,7 @@ bf_zero_pattern_end:
         incq %r13
         jmp bf_parse_loop
 bf_loop_end:
+        emit_commit_offset
         movq $0x2c3c8043, (%r14) #cmpb $0, (%r12, %r13, 1)
         addq $5, %r14
         movq $0x850f, (%r14)    #jne begin
@@ -214,12 +364,7 @@ bf_not_prev:
         incq %r15               #Increase jump distance
         jmp bf_prevnext
 bf_prevnext_end:
-        cmpq $0, %r15
-        je bf_parse_loop_switch         #If it adds up to 0, do nothing
-        movq $0xc58149, (%r14)            #addq ${%r15}, %r13
-        addq $3, %r14
-        movq %r15, (%r14)               #Write actual immediate value
-        addq $4, %r14
+        addq %r15, %rbx         #Defer the move until the index is needed
         jmp bf_parse_loop_switch
 
 bf_parse_end:
@@ -243,6 +388,7 @@ bf_parse_end:
         popq %rdx
 
         #Restore temporary registers
+        popq %rbx
         popq %r14
         popq %r13
         popq %r12
@@ -288,8 +434,8 @@ read_file:
         syscall
 
         pushq %rax              #Store file descriptor for later use
-        movq $64, %rdi
-        call malloc             #Allocate a 64 byte buffer for file stats
+        movq $144, %rdi
+        call malloc             #Allocate a buffer for file stats (struct stat is 144 bytes)
         popq %rdi               #Load the file descriptor into rdi
         pushq %rdi              #Store it again for later use
         pushq %rax              #Store the address of file stats for later use
